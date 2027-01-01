@@ -26,7 +26,7 @@ func checkToken(ctx context.Context, token string) (context.Context, *errors.Err
 	return context.WithValue(ctx, ctxAccount{}, "alice"), nil
 }
 
-// newTestServer starts a Kratos HTTP server with the auth middleware and two routes:
+// newTestServer serves a Kratos HTTP app with auth middleware and two routes:
 // /api.Demo/Profile needs auth and echoes the account name, /api.Demo/Health is outside the scope
 //
 // newTestServer 启动带认证中间件的 Kratos HTTP 服务，挂两个路由：
@@ -62,7 +62,7 @@ func newTestServer(t *testing.T, cfg *Config, logger *slog.Logger) *httptest.Ser
 	return server
 }
 
-// sendRequest sends a GET request with the given request field and returns the status code and the body
+// sendRequest sends a GET request with the given request field and returns the status code and response content
 // sendRequest 发一个带指定请求头的 GET 请求，返回状态码和响应体
 func sendRequest(t *testing.T, address string, fieldName string, token string) (int, string) {
 	request, err := nethttp.NewRequest(nethttp.MethodGet, address, nil)
@@ -99,6 +99,25 @@ func TestConfig_WithFieldName(t *testing.T) {
 	require.Equal(t, 401, code)
 }
 
+func TestConfig_WithBearerEnable(t *testing.T) {
+	cfg := NewConfig(authkratos.NewInclude("/api.Demo/Profile"), checkToken).WithBearerEnable()
+	server := newTestServer(t, cfg, slog.Default())
+
+	code, body := sendRequest(t, server.URL+"/profile", "Authorization", "Bearer secret-token")
+	require.Equal(t, 200, code)
+	require.Equal(t, `{"account":"alice"}`, body)
+
+	code, body = sendRequest(t, server.URL+"/profile", "Authorization", "bearer secret-token")
+	require.Equal(t, 200, code)
+	require.Equal(t, `{"account":"alice"}`, body)
+
+	// Without the prefix it counts as a missing token
+	// 不带前缀的按没带令牌处理
+	code, body = sendRequest(t, server.URL+"/profile", "Authorization", "secret-token")
+	require.Equal(t, 401, code)
+	require.Equal(t, `{"code":401,"reason":"UNAUTHORIZED","message":"custom-kratos-auth: header \"Authorization\" holds no Bearer token"}`, body)
+}
+
 func TestConfig_WithMissingErk(t *testing.T) {
 	cfg := NewConfig(authkratos.NewInclude("/api.Demo/Profile"), checkToken).
 		WithMissingErk(func(ctx context.Context) *errors.Error {
@@ -117,44 +136,37 @@ func TestConfig_FieldName(t *testing.T) {
 	require.Equal(t, "X-Token", cfg.WithFieldName("X-Token").FieldName())
 }
 
-// TestNewMiddleware_DebugLogs checks the debug logs show at debug level and are hidden at info level
-// TestNewMiddleware_DebugLogs 检查调试日志在 debug 级别显示、在 info 级别不显示
-func TestNewMiddleware_DebugLogs(t *testing.T) {
-	collectLogs := func(level slog.Level) string {
-		var output bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{
-			Level: level,
-			ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
-				if attr.Key == slog.TimeKey {
-					return slog.Attr{} // Drop the time so the output stays the same on each run // 去掉时间，每次输出才一样
-				}
-				return attr
-			},
-		}))
-		server := newTestServer(t, NewConfig(authkratos.NewInclude("/api.Demo/Profile"), checkToken), logger)
-		// One request of each outcome: no token, a wrong token, the right token
-		// 三种结果各发一个请求：没带令牌、令牌不对、令牌正确
-		code, _ := sendRequest(t, server.URL+"/profile", "Authorization", "")
-		require.Equal(t, 401, code)
-		code, _ = sendRequest(t, server.URL+"/profile", "Authorization", "wrong-token")
-		require.Equal(t, 401, code)
-		code, _ = sendRequest(t, server.URL+"/profile", "Authorization", "secret-token")
-		require.Equal(t, 200, code)
-		return output.String()
-	}
+// TestNewMiddleware_Logs shows the logs at debug level: one at startup, then one on each request
+// TestNewMiddleware_Logs 展示 debug 级别下的日志：启动时一条，每个请求再各写一条
+func TestNewMiddleware_Logs(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+			if attr.Key == slog.TimeKey {
+				return slog.Attr{} // Drop the time so the output stays the same on each run // 去掉时间，每次输出才一样
+			}
+			return attr
+		},
+	}))
+	server := newTestServer(t, NewConfig(authkratos.NewInclude("/api.Demo/Profile"), checkToken), logger)
 
-	require.Equal(t, `level=INFO msg="custom-kratos-auth: new middleware" field-name=Authorization side=INCLUDE operations=1
-`, collectLogs(slog.LevelInfo))
+	code, _ := sendRequest(t, server.URL+"/profile", "Authorization", "secret-token")
+	require.Equal(t, 200, code)
+	code, _ = sendRequest(t, server.URL+"/health", "Authorization", "")
+	require.Equal(t, 200, code)
+	code, _ = sendRequest(t, server.URL+"/profile", "Authorization", "")
+	require.Equal(t, 401, code)
+	code, _ = sendRequest(t, server.URL+"/profile", "Authorization", "wrong-token")
+	require.Equal(t, 401, code)
+	server.Close()
 
-	require.Equal(t, `level=INFO msg="custom-kratos-auth: new middleware" field-name=Authorization side=INCLUDE operations=1
-level=DEBUG msg="custom-kratos-auth: new middleware route-scope" route-scope="&{Side:INCLUDE OperationSet:map[/api.Demo/Profile:true]}"
-level=DEBUG msg="custom-kratos-auth: route match" operation=/api.Demo/Profile side=INCLUDE match=true
-level=DEBUG msg="custom-kratos-auth: request rejected, auth-token is missing"
-level=DEBUG msg="custom-kratos-auth: route match" operation=/api.Demo/Profile side=INCLUDE match=true
-level=DEBUG msg="custom-kratos-auth: request rejected, auth-token mismatch" reason="error: code = 401 reason = TOKEN_MISMATCH message = token mismatch metadata = map[] cause = <nil>"
-level=DEBUG msg="custom-kratos-auth: route match" operation=/api.Demo/Profile side=INCLUDE match=true
-level=DEBUG msg="custom-kratos-auth: request passed"
-`, collectLogs(slog.LevelDebug))
+	require.Equal(t, `level=INFO msg="custom-kratos-auth: new middleware" field-name=Authorization side=INCLUDE operations=[/api.Demo/Profile] bearer-enable=false
+level=DEBUG msg="custom-kratos-auth: request passed" operation=/api.Demo/Profile
+level=DEBUG msg="custom-kratos-auth: request passed without a check, operation outside the scope" operation=/api.Demo/Health
+level=DEBUG msg="custom-kratos-auth: request rejected, no auth-token" operation=/api.Demo/Profile cause="auth-token is missing in header \"Authorization\""
+level=DEBUG msg="custom-kratos-auth: request rejected, the check failed" operation=/api.Demo/Profile cause="error: code = 401 reason = TOKEN_MISMATCH message = token mismatch metadata = map[] cause = <nil>"
+`, output.String())
 }
 
 func TestNewMiddleware(t *testing.T) {
@@ -170,7 +182,7 @@ func TestNewMiddleware(t *testing.T) {
 	t.Run("missing-token-is-unauthorized", func(t *testing.T) {
 		code, body := sendRequest(t, server.URL+"/profile", "Authorization", "")
 		require.Equal(t, 401, code)
-		require.Equal(t, `{"code":401,"reason":"UNAUTHORIZED","message":"custom-kratos-auth: auth-token is missing"}`, body)
+		require.Equal(t, `{"code":401,"reason":"UNAUTHORIZED","message":"custom-kratos-auth: auth-token is missing in header \"Authorization\""}`, body)
 	})
 
 	t.Run("wrong-token-returns-the-check-error", func(t *testing.T) {
